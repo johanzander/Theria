@@ -103,6 +103,20 @@ def log_anomalies(lines: Iterable[str]) -> list[dict[str, Any]]:
     return list(seen.values())
 
 
+def unconfirmed_sends(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`sent` rows that no later row of the same device has closed (confirmed, failed, sent again)."""
+    open_rows: dict[str, dict[str, Any]] = {}
+    for e in events:
+        device = e.get("device")  # rows from before 2026-11-12 name no device
+        if device is None:
+            continue
+        if e["action"] == "sent":
+            open_rows[device] = e
+        else:
+            open_rows.pop(device, None)
+    return sorted(open_rows.values(), key=lambda e: str(e["at"]))
+
+
 def key_findings(
     runs: Sequence[dict[str, Any]],
     trace: Sequence[dict[str, Any]],
@@ -127,6 +141,11 @@ def key_findings(
     problems = [e for e in events if e["action"] in ("failed", "paused", "reported")]
     for e in problems[-MAX_LISTED:]:
         out.append(f"{str(e['at'])[11:16]} {e['kind']} {e['action']}: {e['detail']}")
+    for e in unconfirmed_sends(events)[-MAX_LISTED:]:
+        out.append(
+            f"{str(e['at'])[11:16]} {e['kind']} sent {e['value_c']} to {e['device']}, "
+            "not confirmed yet and not reported lost"
+        )
     for name, status, detail in preflight:
         if status != "ok":
             out.append(f"Preflight {status}: {name}: {detail}")

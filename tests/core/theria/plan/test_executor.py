@@ -153,11 +153,12 @@ def test_a_manual_change_is_respected_for_an_hour(make):
     assert executor.execute(snapshot([17.0], current[0])).action == "wrote"
 
 
-def test_a_write_that_is_not_confirmed_by_the_read_back_is_reported(make):
+def test_a_write_that_is_not_seen_within_the_wait_is_sent_not_failed(make):
     executor, ha, _ = make(18.0)
     ha.ignore_write = True
     result = executor.execute(snapshot([17.0]))
-    assert result.action == "failed" and "read back" in result.reason
+    assert result.action == "sent" and "read back" in result.reason
+    assert [(e.action, e.value_c) for e in executor.events] == [("sent", 17.0)]
 
 
 def test_a_write_that_is_not_confirmed_says_how_long_it_waited(make):
@@ -224,45 +225,189 @@ def test_a_pump_that_takes_a_few_reads_to_confirm_is_not_a_failure(make):
     )  # not seen as a hand change
 
 
-def test_a_pump_that_never_confirms_is_a_failure_after_the_wait(make):
+def test_a_pump_that_does_not_confirm_within_the_wait_has_sent_the_value(make):
     executor, ha, _ = make(18.0)
     ha.lag = 1000
     result = executor.execute(snapshot([17.0]))
-    assert result.action == "failed" and "read back 18.0" in result.reason
+    assert result.action == "sent" and "read back 18.0" in result.reason
 
 
 def slow_pump_failing_once(make, plan=18.0):
     """The executor has held 17.0; the pump is too slow to confirm the write of `plan` in time."""
-    executor, ha, _ = make(17.0)
+    executor, ha, current = make(17.0)
     assert executor.execute(snapshot([17.0])).action == "kept"
     ha.lag = 1000
-    assert executor.execute(snapshot([plan])).action == "failed"
+    assert executor.execute(snapshot([plan])).action == "sent"
     ha.lag, ha._pending = 0, None
-    return executor, ha
+    return executor, ha, current
 
 
 def test_a_pump_that_accepts_after_the_wait_is_not_taken_for_a_hand_change(make):
-    executor, ha = slow_pump_failing_once(make)
+    executor, ha, _current = slow_pump_failing_once(make)
     ha.setpoint = 18.0  # the pump took the value 15 seconds too late
     assert executor.execute(snapshot([18.0])).action == "kept"
 
 
-def test_a_write_that_never_took_effect_is_simply_tried_again(make):
-    executor, ha = slow_pump_failing_once(make)  # still 17.0 on the pump
-    assert executor.execute(snapshot([18.0])).action == "wrote"
+def test_a_lost_raise_is_tried_again_once_the_hour_is_over(make):
+    executor, _ha, current = slow_pump_failing_once(make)  # still 17.0 on the pump
+    assert executor.execute(snapshot([18.0])).reason == "waiting to raise again"
+    current[0] += timedelta(minutes=56)
+    assert executor.execute(snapshot([18.0], current[0])).action == "wrote"
+
+
+def test_a_lowering_that_never_took_effect_is_simply_tried_again(make):
+    executor, _ha, _current = slow_pump_failing_once(
+        make, plan=16.0
+    )  # still 17.0 on the pump
+    assert executor.execute(snapshot([16.0])).action == "wrote"
 
 
 def test_a_value_that_is_neither_the_old_nor_the_pending_one_is_still_a_hand_change(
     make,
 ):
-    executor, ha = slow_pump_failing_once(make)
+    executor, ha, _current = slow_pump_failing_once(make)
     ha.setpoint = 19.5
     assert executor.execute(snapshot([18.0])).action == "paused"
 
 
 def test_what_was_still_pending_survives_a_restart(make):
-    executor, ha = slow_pump_failing_once(make)
+    executor, _ha, _current = slow_pump_failing_once(make)
     saved = executor.export_state()
-    again, ha2, _ = make(18.0)  # the pump accepted the value while the add-on was down
+    again, _ha2, _ = make(18.0)  # the pump accepted the value while the add-on was down
     again.load_state(saved)
     assert again.execute(snapshot([18.0])).action == "kept"
+
+
+# ---- a write the pump shows late: sent, then confirmed or failed (design 2026-11-12)
+
+
+def sent_17(make, **changes):
+    """The pump at 18.0 is asked for 17.0 and does not show it within the wait."""
+    executor, ha, current = make(18.0, **changes)
+    ha.ignore_write = True
+    assert executor.execute(snapshot([17.0])).action == "sent"
+    ha.ignore_write = False
+    return executor, ha, current
+
+
+def test_a_sent_value_that_arrives_is_confirmed_once(make):
+    executor, ha, current = sent_17(make)
+    ha.setpoint = 17.0  # arrived after 40 s
+    current[0] += timedelta(minutes=15)
+    result = executor.execute(snapshot([17.0], current[0]))
+    assert result.action == "kept"
+    assert [(e.action, e.value_c) for e in executor.events] == [("confirmed", 17.0)]
+    current[0] += timedelta(minutes=15)
+    executor.execute(snapshot([17.0], current[0]))
+    assert executor.events == []
+
+
+def test_a_sent_value_not_seen_within_ten_minutes_has_failed_and_is_written_again(make):
+    executor, ha, current = sent_17(make)
+    current[0] += timedelta(minutes=15)
+    result = executor.execute(snapshot([17.0], current[0]))
+    assert [(e.action, e.value_c) for e in executor.events] == [("failed", 17.0)]
+    assert ha.writes == [17.0, 17.0] and result.action == "wrote"
+
+
+def test_a_value_lost_again_and_again_fails_each_time(make):
+    executor, ha, current = sent_17(make)
+    ha.ignore_write = True
+    actions = []
+    for _ in range(4):
+        current[0] += timedelta(minutes=15)
+        executor.execute(snapshot([17.0], current[0]))
+        actions += [e.action for e in executor.events]
+    assert actions == ["failed", "sent"] * 4
+
+
+def test_a_restart_just_after_a_send_does_not_call_it_lost(make):
+    executor, _ha, current = sent_17(make)
+    saved = executor.export_state()
+    again, ha2, current2 = make(18.0)
+    current2[0] = current[0] + timedelta(seconds=30)
+    again.load_state(saved)
+    ha2.ignore_write = True
+    again.execute(snapshot([17.0], current2[0]))
+    assert [e.action for e in again.events] == []
+
+
+def test_a_raise_that_shows_late_still_starts_the_hour(make):
+    executor, ha, current = make(18.0, max_rts_step_per_hour_c=1.0)
+    ha.ignore_write = True
+    assert executor.execute(snapshot([20.0])).action == "sent"
+    ha.ignore_write = False
+    ha.setpoint = 19.0  # the raise arrived late
+    current[0] += timedelta(minutes=15)
+    result = executor.execute(snapshot([20.0], current[0]))
+    assert result.action == "kept" and ha.writes == [19.0]
+
+
+def test_a_raise_whose_call_errored_still_starts_the_hour(make):
+    executor, ha, current = make(18.0, max_rts_step_per_hour_c=1.0)
+    ha.fail_write = True
+    assert executor.execute(snapshot([20.0])).action == "failed"
+    ha.fail_write = False
+    ha.setpoint = 19.0  # the call went through all the same
+    current[0] += timedelta(minutes=15)
+    assert executor.execute(snapshot([20.0], current[0])).action == "kept"
+    assert ha.setpoint == 19.0
+
+
+def test_an_older_value_arriving_after_a_newer_was_sent_is_not_a_hand_change(make):
+    executor, ha, current = sent_17(make)
+    ha.ignore_write = True
+    current[0] += timedelta(minutes=5)
+    assert executor.execute(snapshot([16.5], current[0])).action == "sent"
+    ha.ignore_write = False
+    ha.setpoint = 17.0  # the first value arrives after the second was sent
+    current[0] += timedelta(minutes=3)
+    result = executor.execute(snapshot([16.5], current[0]))
+    assert result.action == "wrote" and ha.setpoint == 16.5
+    assert [(e.action, e.value_c) for e in executor.events] == [("confirmed", 17.0)]
+
+
+def test_the_base_expected_at_shutdown_never_gives_rows(make):
+    executor, _ha, current = make(17.0)
+    executor.execute(snapshot([17.0]))
+    executor.expect_base()
+    current[0] += timedelta(hours=3)
+    executor.execute(snapshot([17.0], current[0]))
+    assert [e.action for e in executor.events] == []
+
+
+def test_a_slow_restore_has_sent_the_base(make):
+    executor, ha, _ = make(16.5)
+    ha.ignore_write = True
+    assert executor.restore_base().action == "sent"
+
+
+def test_outside_active_mode_a_sent_base_is_checked_without_writing(make):
+    executor, ha, current = make(16.5)
+    ha.ignore_write = True
+    executor.restore_base()
+    ha.ignore_write = False
+    current[0] += timedelta(minutes=15)
+    executor.check_pending()
+    assert [e.action for e in executor.events] == ["failed"] and ha.writes == [18.0]
+    current[0] += timedelta(minutes=15)
+    executor.check_pending()
+    assert executor.events == []  # reported once
+
+
+def test_outside_active_mode_a_base_that_arrived_is_confirmed(make):
+    executor, ha, current = make(16.5)
+    ha.ignore_write = True
+    executor.restore_base()
+    ha.setpoint = 18.0
+    current[0] += timedelta(minutes=15)
+    executor.check_pending()
+    assert [e.action for e in executor.events] == ["confirmed"]
+
+
+def test_a_slow_restore_of_the_base_expected_at_shutdown_still_gives_a_sent_row(make):
+    executor, ha, _ = make(16.5)
+    executor.expect_base()
+    ha.ignore_write = True
+    assert executor.restore_base().action == "sent"
+    assert [(e.action, e.value_c) for e in executor.events] == [("sent", 18.0)]

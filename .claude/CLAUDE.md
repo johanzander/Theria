@@ -135,6 +135,15 @@ and the plan runs as usual; `[TEST MODE] Would call ...` in the log shows what w
 ./test-server.sh  # Import tests and endpoint checks
 ```
 
+### Read the live add-on
+
+```bash
+.venv/bin/python scripts/fetch_live.py OUTDIR /api/plan/forecast-check?days=7 /api/plan/day /api/plan/runs?hours=168
+```
+
+Fetches any GET endpoint of the running add-on through HA ingress (read-only) and saves each as JSON: no browser needed to
+check the plan against what happened.
+
 ### Environment
 
 - Python 3.11+ with `.venv`

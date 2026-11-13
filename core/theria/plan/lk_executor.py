@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from core.theria.plan.confirm import read_until
+from core.theria.plan.pending import PendingWrites, WriteEvent
 from core.theria.plan.settings import PlanSettings
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ def step_up(value_c: float) -> float:
 
 @dataclass(frozen=True)
 class LKResult:
-    action: str  # wrote | kept | paused | failed
+    action: str  # wrote | sent | kept | paused | failed
     target_c: float | None
     reason: str
     at: datetime
@@ -67,7 +68,9 @@ class LKExecutor:
         self._last_written: dict[str, float] = {}
         self._known = False  # something has been written or read as ours
         # values written but not seen before the wait ran out; the cloud may still deliver them
-        self._pending: dict[str, list[tuple[float, datetime]]] = {}
+        self._pending = {e: PendingWrites(e) for e in settings.room_thermostat_entities}
+        # the rows of the last call: sent, confirmed, failed
+        self.events: list[WriteEvent] = []
         self._pause_until: dict[str, datetime] = {}
         # heat shift: rooms changed by hand, and the window that was going on (None: none was)
         self._left_alone: dict[str, str | None] = {}
@@ -78,13 +81,16 @@ class LKExecutor:
 
     def use_settings(self, settings: PlanSettings) -> None:
         self._s = settings
+        for entity in settings.room_thermostat_entities:
+            self._pending.setdefault(entity, PendingWrites(entity))
 
     def export_state(self) -> dict[str, Any]:
         return {
             "last_written": self._last_written if self._known else None,
             "pending": {
-                entity: [[value, at.isoformat()] for value, at in values]
+                entity: values.export()
                 for entity, values in self._pending.items()
+                if values
             },
             "paused": {e: at.isoformat() for e, at in self._pause_until.items()},
             "left_alone": self._left_alone,
@@ -95,15 +101,10 @@ class LKExecutor:
         self._known = isinstance(written, dict)
         self._last_written = written if isinstance(written, dict) else {}
         now = self._now()
-        self._pending = {}
         pending = state.get("pending")  # absent in older state files
-        for entity, values in (pending if isinstance(pending, dict) else {}).items():
-            # older files keep one value and no time
-            self._pending[entity] = (
-                [(float(v), datetime.fromisoformat(at)) for v, at in values]
-                if isinstance(values, list)
-                else [(float(values), now)]
-            )
+        saved = pending if isinstance(pending, dict) else {}
+        for entity, values in self._pending.items():
+            values.load(saved.get(entity), now)
         self._pause_until = {
             e: datetime.fromisoformat(at) for e, at in state.get("paused", {}).items()
         }
@@ -116,29 +117,30 @@ class LKExecutor:
             return f"cannot read {entity}: {e}"
 
     def _expire_pending(self, now: datetime) -> None:
-        for entity, values in list(self._pending.items()):
-            kept = [(v, at) for v, at in values if now - at <= PENDING_GRACE]
-            if kept:
-                self._pending[entity] = kept
-            else:
-                del self._pending[entity]
+        """A `failed` row for a sent value not seen within the grace, which is then dropped."""
+        for values in self._pending.values():
+            self.events += values.overdue(now, PENDING_GRACE, PENDING_GRACE)
 
     def _seen(self, entity: str, value: float) -> bool:
         """Whether `value` is one Theria asked for and the cloud delivered late."""
-        values = self._pending.get(entity, [])
-        match = next(
-            (i for i, (v, _) in enumerate(values) if abs(value - v) < MANUAL_CHANGE_C),
-            None,
-        )
-        if match is None:
-            return False
-        self._last_written[entity] = value
-        remaining = values[match + 1 :]
-        if remaining:
-            self._pending[entity] = remaining
-        else:
-            del self._pending[entity]
-        return True
+        arrived, events = self._pending[entity].seen(value)
+        if arrived:
+            self._last_written[entity] = value
+        self.events += events
+        return arrived
+
+    def check_pending(self) -> None:
+        """Outside active mode: whether the values sent last have arrived. Reads, never writes."""
+        self.events = []
+        for entity, values in self._pending.items():
+            if not values:
+                continue
+            read = self._read_one(entity)
+            if isinstance(read, str):
+                logger.warning(read)
+                continue
+            self._seen(entity, read)
+        self._expire_pending(self._now())
 
     def _by_hand(self, entity: str, value: float) -> bool:
         return (
@@ -163,6 +165,7 @@ class LKExecutor:
     ) -> LKResult:
         now = self._now()
         self.last_read = self.last_targets = None
+        self.events = []
         self._expire_pending(now)
         current: dict[str, float] = {}
         failures: list[str] = []
@@ -180,7 +183,7 @@ class LKExecutor:
             changed.append(entity)
             self._pause_until[entity] = now + MANUAL_PAUSE
             self._last_written.pop(entity, None)
-            self._pending.pop(entity, None)
+            self._pending[entity].clear()
             self._left_alone[entity] = window
         free = {e: v for e, v in current.items() if not self._skip(e, window, now)}
         default = self._s.lk_base_c
@@ -210,13 +213,14 @@ class LKExecutor:
         """As the pump executor's: the base may arrive, and the value it replaces is still fine."""
         now = self._now()
         for entity in self._s.room_thermostat_entities:
-            self._pending.setdefault(entity, []).append((self._s.lk_base_c, now))
+            self._pending[entity].add(self._s.lk_base_c, now, announced=False)
         self._pause_until = {}
         self._left_alone = {}
 
     def restore_base(self) -> LKResult:
         """Thermostats back to the base (kill switch, leaving active mode, trouble)."""
         now = self._now()
+        self.events = []
         current: dict[str, float] = {}
         failures: list[str] = []
         for entity in self._s.room_thermostat_entities:
@@ -225,6 +229,7 @@ class LKExecutor:
                 failures.append(read)
             else:
                 current[entity] = read
+                self._seen(entity, read)
         self._pause_until = {}
         self._left_alone = {}
         targets = dict.fromkeys(current, self._s.lk_base_c)
@@ -241,6 +246,7 @@ class LKExecutor:
         failures: list[str],
     ) -> LKResult:
         wrote = False
+        sent: list[str] = []
         for entity, value in current.items():
             target = targets[entity]
             if abs(value - target) <= AT_TARGET_C:
@@ -258,13 +264,16 @@ class LKExecutor:
                 )
             except (RuntimeError, ValueError, KeyError, TypeError) as e:
                 failures.append(f"{entity}: {e}")
-                self._pending.setdefault(entity, []).append((target, now))
-                continue  # the call may have gone through all the same
-            if abs(confirmed - target) > CONFIRM_TOLERANCE_C:
-                failures.append(f"{entity}: read back {confirmed}, wrote {target}")
-                self._pending.setdefault(entity, []).append((target, now))
+                # the call may have gone through all the same
+                self._pending[entity].add(target, now, announced=False)
                 continue
-            self._pending.pop(entity, None)
+            if abs(confirmed - target) > CONFIRM_TOLERANCE_C:
+                waited = f"{entity}: read back {confirmed}, wrote {target}"
+                sent.append(waited)
+                if self._pending[entity].add(target, now, announced=True):
+                    self.events.append(WriteEvent(entity, "sent", target, waited))
+                continue
+            self._pending[entity].clear()
             self._last_written[entity] = target
             wrote = True
         self._known = self._known or bool(self._last_written)
@@ -276,6 +285,9 @@ class LKExecutor:
         if failures:
             logger.error("LK thermostat write failed: %s", "; ".join(failures))
             return LKResult("failed", shown, "; ".join(failures), now)
+        if sent:
+            logger.info("LK thermostats sent, not shown yet: %s", "; ".join(sent))
+            return LKResult("sent", shown, "; ".join(sent), now)
         if wrote:
             logger.info("LK thermostats -> %s (%s)", targets, reason)
         return LKResult("wrote" if wrote else "kept", shown, reason, now)

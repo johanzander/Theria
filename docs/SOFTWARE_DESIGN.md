@@ -104,15 +104,33 @@ end. `guard_reason` ends a sell for the pump when the salon is under its limit o
 ### PlanExecutor and SafetyMonitor (`plan/executor.py`)
 
 Writes the current hour's setpoint, rounded to `rts_step_c` and inside the range. A raise is at most
-`max_rts_step_per_hour_c` and at most once per 55 minutes. A plan older than 45 minutes returns the pump to `rts_base_c`.
-A value that differs from the last written by 0.25 C or more is a hand change and pauses writing for one hour.
+`max_rts_step_per_hour_c` and at most once per 55 minutes, counted from the attempt, so a raise that shows late is still a
+raise. A plan older than 45 minutes returns the pump to `rts_base_c`.
+A value that differs from the last written by 0.25 C or more, and is not a value still pending, is a hand change and pauses
+writing for one hour.
 `SafetyMonitor` reports the electric heater running for two checks while the setpoint is raised. It does not stop the plan.
+
+### Slow writes: sent, confirmed, failed (`plan/pending.py`)
+
+Every write is read back for about 18 s. The pump takes up to about 40 s over MQTT, the LK cloud up to about 15 min. A write
+that Home Assistant accepted but the device did not show in time is **sent**, not failed: the value is kept as pending with its
+send time, so its late arrival is not a hand change. The action log then gets one row per device: `sent`, followed by
+`confirmed` when the device shows it, or one `failed` when it has not shown within the grace (pump 10 min, LK 1 h, from the send
+time, so a restart does not count as lost). Writing the same value again while it is pending adds no row. Values expected
+without a write of their own (`expect_base` at start and shutdown) give no rows. `failed` as a cycle result means the call
+raised or the device could not be read. Rows carry `device` and `value_c`; the debug export lists a `sent` that nothing has
+closed yet. Design: `docs/superpowers/specs/2026-11-12-slow-write-confirmation-design.md`.
+
+Leaving active mode: a restore that is sent counts as restored (only a raised call or an unreadable device keeps the mode
+active). Outside active mode each cycle reads the devices with a pending base: `confirmed`, or after the grace `failed`, the
+trouble notification, and one more write of the base (once per leave).
 
 ### LKExecutor (`plan/lk_executor.py`)
 
 Writes each LK thermostat, room by room: reads, rewrites while the value read differs, and restores `lk_base_c` when leaving active
-mode. A room that cannot be read does not stop the other. Values not yet confirmed are kept as pending for one hour, and any of them
-arriving late is not a hand change. A hand change pauses that room for an hour and leaves it alone until the next window.
+mode. A room that cannot be read does not stop the other. Values not yet confirmed are kept as pending for one hour (see slow
+writes above), and any of them arriving late is not a hand change. A hand change pauses that room for an hour and leaves it alone
+until the next window.
 
 `PlanService._shift_holds` gives every room its target and the window it belongs to; with no fresh plan every room gets the normal
 target.

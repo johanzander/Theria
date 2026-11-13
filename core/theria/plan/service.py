@@ -55,6 +55,7 @@ from core.theria.plan.morning import MorningRules, update_margin
 from core.theria.plan.night_drift import NightDrift
 from core.theria.plan.outcomes import DayOutcome, OutcomeInputs
 from core.theria.plan.parameter_log import ParameterLog
+from core.theria.plan.pending import WriteEvent
 from core.theria.plan.plan_model import (
     HourPlan,
     Plan,
@@ -277,6 +278,8 @@ class PlanService:
         self._restore_failed = (
             False  # leaving active mode failed: no window may be reapplied
         )
+        # after leaving active mode a base that did not arrive is written once more, not again
+        self._base_rewritten = False
         self._events: deque[dict[str, Any]] = deque(
             [] if event_log is None else event_log.read(LOG_KEPT), maxlen=LOG_KEPT
         )
@@ -348,6 +351,7 @@ class PlanService:
             if was_active and mode != "active" and self._executor is not None:
                 failure = self._restore_all()
                 self._restore_failed = failure is not None
+                self._base_rewritten = False
                 if failure is not None:
                     raise SetpointRestoreError(
                         f"the base setpoints could not be restored ({failure}); "
@@ -525,8 +529,17 @@ class PlanService:
         self._record_parameters("margin", decision.reason)
         self._notify(MARGIN_NOTIFICATION, "Theria: night margin", decision.reason)
 
-    def _log(self, kind: str, action: str, detail: str) -> None:
-        event = {"at": self._now(), "kind": kind, "action": action, "detail": detail}
+    def _log(
+        self, kind: str, action: str, detail: str, write: WriteEvent | None = None
+    ) -> None:
+        event: dict[str, Any] = {
+            "at": self._now(),
+            "kind": kind,
+            "action": action,
+            "detail": detail,
+        }
+        if write is not None:  # a value sent, confirmed or lost: which device and value
+            event |= {"device": write.device, "value_c": write.value_c}
         self._events.append(event)
         if self._event_log is not None:
             self._event_log.append(event)
@@ -578,13 +591,68 @@ class PlanService:
         assert self._executor is not None
         failures = []
         pump = self._executor.restore_base()
+        self._log_result("pump", pump, self._executor.events)
         if pump.action == "failed":
             failures.append(f"pump: {pump.reason}")
         if self._lk is not None:
             lk = self._lk.restore_base()
+            self._log_result("lk", lk, self._lk.events)
             if lk.action == "failed":
                 failures.append(f"LK: {lk.reason}")
         return "; ".join(failures) or None
+
+    def _log_result(
+        self,
+        kind: str,
+        result: ExecutionResult | LKResult,
+        events: list[WriteEvent],
+    ) -> None:
+        """A row for what a write cycle did, and one per value sent, confirmed or lost. A sent
+        value has its own row with the device, so the cycle's `sent` is not repeated."""
+        if result.action not in ("kept", "sent"):
+            self._log(kind, result.action, f"{result.target_c}: {result.reason}")
+        for event in events:
+            device = "" if kind == "pump" else f"{event.device} "
+            self._log(kind, event.action, f"{device}{event.detail}", event)
+
+    def _check_restore(self) -> None:
+        """Outside active mode: whether the base written on leaving it has arrived. A base that
+        did not is reported, and written once more."""
+        if self._executor is None:
+            return
+        with self._lock:
+            if self._mode == "active":
+                return
+            devices: list[tuple[str, PlanExecutor | LKExecutor]] = [
+                ("pump", self._executor)
+            ]
+            if self._lk is not None:
+                devices.append(("lk", self._lk))
+            changed = False
+            for kind, executor in devices:
+                executor.check_pending()
+                changed = changed or bool(executor.events)
+                lost = [e for e in executor.events if e.action == "failed"]
+                for event in executor.events:
+                    device = "" if kind == "pump" else f"{event.device} "
+                    self._log(kind, event.action, f"{device}{event.detail}", event)
+                for event in lost:
+                    trouble = (
+                        f"the base setpoint {event.value_c} did not arrive on "
+                        f"{event.device} after leaving active mode"
+                    )
+                    self._last_trouble = trouble
+                    self._notify(
+                        TROUBLE_NOTIFICATION,
+                        "Theria: base setpoint not restored",
+                        trouble,
+                    )
+                if lost and not self._base_rewritten:
+                    result = executor.restore_base()
+                    self._log_result(kind, result, executor.events)
+                    self._base_rewritten = True
+            if changed:
+                self._save_state()
 
     def _automation_is_on(self) -> bool:
         state = self._ha.get_state(self._settings.conflicting_automation_entity)
@@ -1250,6 +1318,11 @@ class PlanService:
                 await asyncio.to_thread(self._control)
             except Exception:
                 logger.exception("plan control failed")
+        else:
+            try:
+                await asyncio.to_thread(self._check_restore)
+            except Exception:  # supervisor boundary: the loop must survive
+                logger.exception("checking the restored base failed")
 
     def _plan_hour_now(self, now: datetime) -> HourPlan | None:
         snapshot = self.latest()
@@ -1455,15 +1528,13 @@ class PlanService:
                 self._log("trouble", "reported", trouble)
                 self._notify(TROUBLE_NOTIFICATION, "Theria: heater running", trouble)
             pump = self._executor.execute(self.latest())
-            if pump.action != "kept":
-                self._log("pump", pump.action, f"{pump.target_c}: {pump.reason}")
+            self._log_result("pump", pump, self._executor.events)
             holds = None
             lk = None
             if self._lk is not None:
                 holds, window = self._shift_holds()
                 lk = self._lk.execute(holds, window)
-                if lk.action != "kept":
-                    self._log("lk", lk.action, f"{lk.target_c}: {lk.reason}")
+                self._log_result("lk", lk, self._lk.events)
             self._trace_cycle(pump, lk, holds)
             self._save_state()
 

@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from core.theria.plan.confirm import CONFIRM_INTERVAL_S, read_until
+from core.theria.plan.pending import PendingWrites, WriteEvent
 from core.theria.plan.settings import PlanSettings
 from core.theria.plan.snapshot import PlanSnapshot
 
@@ -28,11 +29,13 @@ MANUAL_CHANGE_C = (
 )
 CONFIRM_TOLERANCE_C = 0.25
 AUX_CHECKS = 2  # consecutive checks (15 min apart) with the electric heater running
+# a sent setpoint not on the pump this long after the write is lost (it takes about 40 s)
+PUMP_GRACE = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
 class ExecutionResult:
-    action: str  # wrote | kept | fallback | paused | failed
+    action: str  # wrote | sent | kept | fallback | paused | failed
     target_c: float | None
     written_c: float | None
     reason: str
@@ -68,9 +71,11 @@ class PlanExecutor:
         self._now = now
         self._sleep = sleep
         self._last_written: float | None = None
-        # A value that was written but not seen on the pump before the wait ran out: the pump may
-        # still accept it, and then it is not a hand change.
-        self._pending: float | None = None
+        # Values written but not seen on the pump before the wait ran out: the pump may still
+        # accept them, and then they are not a hand change.
+        self._pending = PendingWrites("pump")
+        # the rows of the last call: sent, confirmed, failed
+        self.events: list[WriteEvent] = []
         self._last_raise_at: datetime | None = None
         self._pause_until: datetime | None = None
         self.last_result: ExecutionResult | None = None
@@ -85,32 +90,56 @@ class PlanExecutor:
         """What the executor remembers, so that a restart does not forget a hand change."""
         return {
             "last_written": self._last_written,
-            "pending": self._pending,
+            "pending": self._pending.export(),
             "last_raise_at": _iso(self._last_raise_at),
             "pause_until": _iso(self._pause_until),
         }
 
     def load_state(self, state: dict[str, Any]) -> None:
         self._last_written = state["last_written"]
-        self._pending = state.get("pending")  # absent in older state files
+        self._pending.load(state.get("pending"), self._now())  # absent in older files
         self._last_raise_at = _moment(state["last_raise_at"])
         self._pause_until = _moment(state["pause_until"])
+
+    def _read(self) -> float:
+        return float(
+            self._ha.get_climate_state(self._s.room_setpoint_entity)[
+                "target_temperature"
+            ]
+        )
+
+    def _settle_pending(self, current: float, now: datetime) -> None:
+        """Rows for sent values that have arrived or are overdue; an arrived one is ours."""
+        arrived, events = self._pending.seen(current)
+        if arrived:
+            self._last_written = current
+        self.events += events + self._pending.overdue(now, PUMP_GRACE, None)
+
+    def check_pending(self) -> None:
+        """Outside active mode: whether the values sent last have arrived. Reads, never writes."""
+        self.events = []
+        if not self._pending:
+            return
+        try:
+            current = self._read()
+        except (RuntimeError, ValueError, KeyError, TypeError):
+            logger.warning("cannot read the room setpoint", exc_info=True)
+            return
+        self._settle_pending(current, self._now())
 
     def execute(self, snapshot: PlanSnapshot | None) -> ExecutionResult:
         """Apply the plan's hour."""
         now = self._now()
         self.last_read = None
+        self.events = []
         try:
-            current = float(
-                self._ha.get_climate_state(self._s.room_setpoint_entity)[
-                    "target_temperature"
-                ]
-            )
+            current = self._read()
         except (RuntimeError, ValueError, KeyError, TypeError) as e:
             return self._record(
                 ExecutionResult("failed", None, None, f"cannot read setpoint: {e}", now)
             )
         self.last_read = current
+        self._settle_pending(current, now)
         if self._pause_until is not None and now < self._pause_until:
             return self._record(
                 ExecutionResult(
@@ -121,18 +150,14 @@ class PlanExecutor:
                     now,
                 )
             )
-        if self._pending is not None and abs(current - self._pending) < MANUAL_CHANGE_C:
-            self._last_written, self._pending = self._pending, None  # it got there
         if (
             self._last_written is not None
             and abs(current - self._last_written) >= MANUAL_CHANGE_C
-            and (
-                self._pending is None or abs(current - self._pending) >= MANUAL_CHANGE_C
-            )
+            and not self._pending.holds(current)
         ):
             self._pause_until = now + MANUAL_PAUSE
             self._last_written = None
-            self._pending = None
+            self._pending.clear()
             return self._record(
                 ExecutionResult(
                     "paused", None, None, f"setpoint changed by hand to {current}", now
@@ -183,22 +208,20 @@ class PlanExecutor:
         """The base may arrive on the pump from here on: a stop that is cut short must not leave the next
         start to take either the base or the value it was written over for a hand change.
         """
-        self._pending = self._s.rts_base_c
+        self._pending.add(self._s.rts_base_c, self._now(), announced=False)
         self._pause_until = None
 
     def restore_base(self) -> ExecutionResult:
         """Write the base setpoint (kill switch, leaving active mode)."""
         now = self._now()
+        self.events = []
         try:
-            current = float(
-                self._ha.get_climate_state(self._s.room_setpoint_entity)[
-                    "target_temperature"
-                ]
-            )
+            current = self._read()
         except (RuntimeError, ValueError, KeyError, TypeError) as e:
             return self._record(
                 ExecutionResult("failed", None, None, f"cannot read setpoint: {e}", now)
             )
+        self._settle_pending(current, now)
         self._pause_until = None
         return self._write(
             self._s.rts_base_c, current, "wrote", "restore base", now, False
@@ -216,6 +239,9 @@ class PlanExecutor:
         if abs(value - current) < 1e-9:
             self._last_written = value  # a later hand change is then noticed
             return self._record(ExecutionResult("kept", value, None, reason, now))
+        if raising:
+            # the hour starts with the attempt: a raise that shows late is still a raise
+            self._last_raise_at = now
         try:
             self._ha.set_temperature(self._s.room_setpoint_entity, value)
             reads = 0
@@ -223,11 +249,7 @@ class PlanExecutor:
             def read_back() -> float:
                 nonlocal reads
                 reads += 1
-                return float(
-                    self._ha.get_climate_state(self._s.room_setpoint_entity)[
-                        "target_temperature"
-                    ]
-                )
+                return self._read()
 
             confirmed = read_until(
                 read_back,
@@ -237,29 +259,24 @@ class PlanExecutor:
             )
         except (RuntimeError, ValueError, KeyError, TypeError) as e:
             logger.error("writing the room setpoint failed: %s", e)
-            self._pending = value  # the call may have gone through all the same
+            # the call may have gone through all the same
+            self._pending.add(value, now, announced=False)
             return self._record(
                 ExecutionResult("failed", value, None, f"write failed: {e}", now)
             )
         if abs(confirmed - value) > CONFIRM_TOLERANCE_C:
-            logger.error(
-                "room setpoint %s was not accepted, read back %s", value, confirmed
+            waited = (
+                f"read back {confirmed} after {reads} reads over "
+                f"{(reads - 1) * CONFIRM_INTERVAL_S:.0f}s, wrote {value}"
             )
-            self._pending = value  # the pump may still accept it
-            return self._record(
-                ExecutionResult(
-                    "failed",
-                    value,
-                    None,
-                    f"read back {confirmed} after {reads} reads over "
-                    f"{(reads - 1) * CONFIRM_INTERVAL_S:.0f}s, wrote {value}",
-                    now,
+            logger.info("pump room setpoint %s sent, not shown yet: %s", value, waited)
+            if self._pending.add(value, now, announced=True):
+                self.events.append(
+                    WriteEvent("pump", "sent", value, f"{value}: {waited}")
                 )
-            )
+            return self._record(ExecutionResult("sent", value, None, waited, now))
         self._last_written = value
-        self._pending = None
-        if raising:
-            self._last_raise_at = now
+        self._pending.clear()
         logger.info("room setpoint %s -> %s (%s)", current, value, reason)
         return self._record(ExecutionResult(action, value, value, reason, now))
 

@@ -162,3 +162,29 @@ def test_the_endpoint_serves_the_report_as_a_download(settings, tmp_path):
     assert response.status_code == 200
     assert "attachment" in response.headers["content-disposition"]
     assert response.text.startswith("# Theria debug export")
+
+
+def _row(minute, kind, action, device=None, value_c=None):
+    row = {
+        "at": (T0 + timedelta(minutes=minute)).isoformat(),
+        "kind": kind,
+        "action": action,
+        "detail": f"{value_c}",
+    }
+    if device is not None:
+        row |= {"device": device, "value_c": value_c}
+    return row
+
+
+def test_a_sent_value_with_no_confirmed_or_failed_yet_is_a_finding():
+    events = [
+        _row(0, "pump", "sent", "pump", 17.0),
+        _row(5, "pump", "confirmed", "pump", 17.0),
+        _row(10, "lk", "sent", "climate.lk_a", 19.0),
+        _row(15, "lk", "sent", "climate.lk_b", 19.0),
+        _row(20, "lk", "failed", "climate.lk_b", 19.0),
+    ]
+    findings = key_findings([], [], events, [], [])
+    open_rows = [f for f in findings if "not confirmed yet" in f]
+    assert len(open_rows) == 1 and "climate.lk_a" in open_rows[0]
+    assert any("lk failed" in f for f in findings)

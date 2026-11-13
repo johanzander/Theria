@@ -9,7 +9,9 @@ THERMOSTATS = ("climate.lk_a", "climate.lk_b")
 
 
 class FakeLK:
-    def __init__(self, value=21.0):  # the thermostats as set by hand, away from the normal target
+    def __init__(
+        self, value=21.0
+    ):  # the thermostats as set by hand, away from the normal target
         self.values = dict.fromkeys(THERMOSTATS, value)
         self.writes = []
         self.fail = set()
@@ -108,10 +110,13 @@ def test_one_unreachable_thermostat_does_not_stop_the_other(lk_settings):
     assert result.action == "failed" and ha.values["climate.lk_b"] == LIMIT
 
 
-def test_a_write_that_is_not_accepted_is_reported_not_assumed(lk_settings):
+def test_a_write_not_seen_within_the_wait_is_sent_not_assumed(lk_settings):
     executor, ha, _ = make(lk_settings, FakeLK(21.0))
     ha.ignore.add("climate.lk_b")
-    assert executor.execute().action == "failed"
+    assert executor.execute().action == "sent"
+    assert [(e.device, e.action, e.value_c) for e in executor.events] == [
+        ("climate.lk_b", "sent", LIMIT)
+    ]
 
 
 def test_restore_writes_the_base_everywhere_and_reports_failure(lk_settings):
@@ -156,7 +161,7 @@ def slow_cloud_failing_once(lk_settings):
     executor, ha, now = make(lk_settings, FakeLK(LIMIT))
     assert executor.execute().action == "kept"
     ha.lag = 1000
-    assert executor.execute({"climate.lk_a": 20.5}).action == "failed"
+    assert executor.execute({"climate.lk_a": 20.5}).action == "sent"
     ha.lag, ha._pending = 0, {}
     now[0] += timedelta(minutes=15)
     return executor, ha, now
@@ -196,7 +201,7 @@ def test_the_thermostat_that_took_the_value_is_not_a_hand_change_when_the_other_
     ha.ignore.add("climate.lk_b")  # the cloud does not deliver this one in time
     holds = {"climate.lk_a": 20.5, "climate.lk_b": 20.5}
     result = executor2.execute(holds, "w1")
-    assert result.action == "failed" and ha.values["climate.lk_a"] == 20.5
+    assert result.action == "sent" and ha.values["climate.lk_a"] == 20.5
     ha.ignore.discard("climate.lk_b")
     ha.values["climate.lk_b"] = 20.5  # delivered late
     now2[0] += timedelta(minutes=15)
@@ -286,11 +291,13 @@ def test_a_late_confirmation_of_an_earlier_value_is_not_a_hand_change(shift_sett
     executor, ha, now = make(shift_settings, FakeLK(BASE))
     executor.execute()
     ha.lag = 1000
-    assert executor.execute({"climate.lk_a": 19.0}, "w1").action == "failed"
+    assert executor.execute({"climate.lk_a": 19.0}, "w1").action == "sent"
     now[0] += timedelta(minutes=15)
-    assert executor.execute({"climate.lk_a": 20.5}, "w2").action == "failed"
+    assert executor.execute({"climate.lk_a": 20.5}, "w2").action == "sent"
     ha.lag, ha._pending = 0, {}
-    ha.values["climate.lk_a"] = 19.0  # the first write arrives after the second was sent
+    ha.values["climate.lk_a"] = (
+        19.0  # the first write arrives after the second was sent
+    )
     now[0] += timedelta(minutes=15)
     result = executor.execute({"climate.lk_a": 20.5}, "w2")
     assert result.action == "wrote"
@@ -307,3 +314,93 @@ def test_a_pending_value_expires_after_the_grace_period(shift_settings):
     ha.values["climate.lk_a"] = 19.0
     result = executor.execute({"climate.lk_a": 19.0}, "w1")
     assert result.action == "paused"
+
+
+# ---- a value the cloud shows late: sent, then confirmed or failed (design 2026-11-12)
+
+A, B = THERMOSTATS
+
+
+def rows(executor):
+    return [(e.device, e.action, e.value_c) for e in executor.events]
+
+
+def test_the_same_value_written_while_the_cloud_is_slow_gives_one_sent_and_one_confirmed(
+    lk_settings,
+):
+    executor, ha, now = make(lk_settings, FakeLK(LIMIT))
+    executor.execute()
+    ha.ignore.add(A)
+    seen = []
+    for _ in range(3):
+        executor.execute({A: 19.0}, "w1")
+        seen += rows(executor)
+        now[0] += timedelta(minutes=5)
+    ha.ignore.discard(A)
+    ha.values[A] = 19.0  # the cloud delivers after 15 min
+    assert executor.execute({A: 19.0}, "w1").action == "kept"
+    seen += rows(executor)
+    assert seen == [(A, "sent", 19.0), (A, "confirmed", 19.0)]
+
+
+def test_a_value_never_seen_fails_once_after_the_grace_and_is_sent_again(lk_settings):
+    executor, ha, now = make(lk_settings, FakeLK(LIMIT))
+    executor.execute()
+    ha.ignore.add(A)
+    seen = []
+    for _ in range(6):  # 0, 15, ..., 75 min
+        executor.execute({A: 19.0}, "w1")
+        seen += [(device, action) for device, action, _ in rows(executor)]
+        now[0] += timedelta(minutes=15)
+    assert seen == [(A, "sent"), (A, "failed"), (A, "sent")]
+
+
+def test_the_base_expected_at_start_gives_no_rows(lk_settings):
+    executor, _, now = make(lk_settings, FakeLK(LIMIT))
+    executor.execute()
+    executor.expect_base()
+    now[0] += timedelta(hours=2)
+    executor.execute()
+    assert rows(executor) == []
+
+
+def test_one_room_wrote_and_the_other_sent(lk_settings):
+    executor, ha, _ = make(lk_settings, FakeLK(LIMIT))
+    executor.execute()
+    ha.ignore.add(B)
+    result = executor.execute({A: 19.0, B: 19.0}, "w1")
+    assert result.action == "sent" and rows(executor) == [(B, "sent", 19.0)]
+
+
+def test_a_hand_change_in_one_room_does_not_hide_a_sent_in_the_other(lk_settings):
+    executor, ha, now = make(lk_settings, FakeLK(LIMIT))
+    executor.execute(HOLD_BOTH, "w1")
+    ha.values[A] = 21.0  # by hand
+    ha.ignore.add(B)
+    now[0] += timedelta(minutes=15)
+    result = executor.execute({A: 19.0, B: 18.5}, "w1")
+    assert result.action == "paused" and rows(executor) == [(B, "sent", 18.5)]
+
+
+def test_outside_active_mode_a_sent_base_is_confirmed_without_writing(lk_settings):
+    executor, ha, now = make(lk_settings, FakeLK(21.0))
+    ha.ignore.add(A)
+    assert executor.restore_base().action == "sent"
+    writes = list(ha.writes)
+    ha.ignore.discard(A)
+    ha.values[A] = LIMIT
+    now[0] += timedelta(minutes=15)
+    executor.check_pending()
+    assert rows(executor) == [(A, "confirmed", LIMIT)] and ha.writes == writes
+
+
+def test_outside_active_mode_a_lost_base_fails_once(lk_settings):
+    executor, ha, now = make(lk_settings, FakeLK(21.0))
+    ha.ignore.add(A)
+    executor.restore_base()
+    seen = []
+    for _ in range(6):
+        now[0] += timedelta(minutes=15)
+        executor.check_pending()
+        seen += rows(executor)
+    assert seen == [(A, "failed", LIMIT)]

@@ -98,7 +98,7 @@ def test_the_state_is_saved_before_the_base_is_written_in_case_the_stop_is_cut_s
     asyncio.run(service.stop())
     # the supervisor may kill the add-on while the thermostats are still being confirmed: what
     # is on disk by then must already say that the base may arrive
-    assert saved_at_first_write == [18.0]
+    assert [value for value, *_ in saved_at_first_write[0]] == [18.0]
 
 
 def test_a_stop_that_was_cut_short_before_the_thermostats_changed_is_not_a_hand_change(
