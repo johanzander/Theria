@@ -19,6 +19,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from core.theria.plan.calibration_data import (
+    COUNTER_LEAD_IN_HOURS,
     FLOW_PLAUSIBLE_C,
     MAX_AUX_KWH_PER_HOUR,
     MAX_ENERGY_KWH_PER_HOUR,
@@ -31,6 +32,7 @@ from core.theria.plan.calibration_data import (
 from core.theria.plan.series import (
     FloatArray,
     despike,
+    from_earlier,
     hour_floor,
     hourly_counter_energy,
     hourly_grid,
@@ -105,8 +107,17 @@ def load_measured(
         return source.series(entity, first, stop, field)
 
     def counter(entity: str, max_kwh_per_hour: float) -> FloatArray:
-        return hourly_counter_energy(
-            series(entity), first, n, max_kwh_per_hour, SMALL_GAP_HOURS
+        return from_earlier(
+            lambda since, hours: hourly_counter_energy(
+                source.series(entity, since, stop),
+                since,
+                hours,
+                max_kwh_per_hour,
+                SMALL_GAP_HOURS,
+            ),
+            first,
+            n,
+            COUNTER_LEAD_IN_HOURS,
         )
 
     sun = {w.start: w.shortwave_wm2 for w in weather_history(first, stop)}
@@ -121,18 +132,33 @@ def load_measured(
         ),
         energy_kwh=counter(settings.energy_counter_entity, MAX_ENERGY_KWH_PER_HOUR)
         + counter(settings.aux_energy_entity, MAX_AUX_KWH_PER_HOUR),
-        rts_c=to_hourly(
-            series(settings.room_setpoint_entity, "temperature"),
+        rts_c=from_earlier(
+            lambda since, hours: to_hourly(
+                source.series(
+                    settings.room_setpoint_entity, since, stop, "temperature"
+                ),
+                since,
+                hours,
+                how="last",
+                ffill_hours=SETPOINT_FFILL_HOURS,
+            ),
             first,
             n,
-            how="last",
-            ffill_hours=SETPOINT_FFILL_HOURS,
+            SETPOINT_FFILL_HOURS,
         ),
-        flow_c=to_hourly(
-            plausible(series(settings.flow_setpoint_entity), FLOW_PLAUSIBLE_C),
+        flow_c=from_earlier(
+            lambda since, hours: to_hourly(
+                plausible(
+                    source.series(settings.flow_setpoint_entity, since, stop),
+                    FLOW_PLAUSIBLE_C,
+                ),
+                since,
+                hours,
+                ffill_hours=FLOW_FFILL_HOURS,
+            ),
             first,
             n,
-            ffill_hours=FLOW_FFILL_HOURS,
+            FLOW_FFILL_HOURS,
         ),
         t_out_c=interpolate_gaps(
             despike(

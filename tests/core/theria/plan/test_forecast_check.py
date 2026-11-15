@@ -217,3 +217,62 @@ def test_the_flow_target_holds_between_reports(settings):
         source, settings, lambda a, b: [], HOUR, HOUR + timedelta(hours=4)
     )
     assert measured.at(HOUR + timedelta(hours=3))["flow_c"] == 35.0
+
+
+class WindowSource:
+    """History as InfluxDB serves it: only the points in [start, stop)."""
+
+    def __init__(self, points):
+        self.points = points
+
+    def series(self, entity_id, start, stop, field=None):
+        return [
+            (moment, value)
+            for moment, value in self.points.get((entity_id, field), [])
+            if start <= moment < stop
+        ]
+
+
+def test_a_setpoint_set_days_before_the_checked_hour_is_measured(settings):
+    """The setpoint is logged only when it changes; the check loads one hour at a time."""
+    source = WindowSource(
+        {
+            (settings.room_setpoint_entity, "temperature"): [
+                (HOUR - timedelta(days=2), 18.0)
+            ]
+        }
+    )
+    measured = load_measured(
+        source, settings, lambda a, b: [], HOUR, HOUR + timedelta(hours=1)
+    )
+    assert measured.at(HOUR)["rts_c"] == 18.0
+
+
+def test_a_flow_target_set_before_the_checked_hour_is_measured(settings):
+    source = WindowSource(
+        {(settings.flow_setpoint_entity, None): [(HOUR - timedelta(hours=5), 35.0)]}
+    )
+    measured = load_measured(
+        source, settings, lambda a, b: [], HOUR, HOUR + timedelta(hours=1)
+    )
+    assert measured.at(HOUR)["flow_c"] == 35.0
+
+
+def test_the_energy_of_a_single_checked_hour_is_measured(settings):
+    """The counter reading before the hour is what the hour's use is counted from."""
+    source = WindowSource(
+        {
+            (settings.energy_counter_entity, None): [
+                (HOUR - timedelta(minutes=20), 1000.0),
+                (HOUR + timedelta(minutes=40), 1002.0),
+            ],
+            (settings.aux_energy_entity, None): [
+                (HOUR - timedelta(hours=10), 40.0),
+                (HOUR + timedelta(minutes=50), 40.0),
+            ],
+        }
+    )
+    measured = load_measured(
+        source, settings, lambda a, b: [], HOUR, HOUR + timedelta(hours=1)
+    )
+    assert measured.at(HOUR)["energy_kwh"] == 2.0

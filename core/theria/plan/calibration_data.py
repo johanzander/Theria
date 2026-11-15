@@ -32,6 +32,8 @@ MAX_HEAT_KWH_PER_HOUR = (
 )
 SETPOINT_FFILL_HOURS = 24 * 60  # setpoints are only logged when they change
 SMALL_GAP_HOURS = 3
+# a quiet counter's last reading before the window can be hours old
+COUNTER_LEAD_IN_HOURS = 24
 MIN_OVERLAP_HOURS = 168  # a week of both sensors to know their usual difference
 MIN_OVERLAP_DAYS = (
     14  # full days of both sensors to know how much more one of them swings

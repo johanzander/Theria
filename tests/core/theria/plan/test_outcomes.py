@@ -108,7 +108,9 @@ def test_the_base_setpoint_may_differ_hour_by_hour():
 
 def feed_prices(hours: int, price: float = 1.5) -> list[PricePeriod]:
     """What the Nord Pool feed answers for the hours: four quarters each at one price."""
-    return [PricePeriod(START + timedelta(minutes=15 * q), price) for q in range(4 * hours)]
+    return [
+        PricePeriod(START + timedelta(minutes=15 * q), price) for q in range(4 * hours)
+    ]
 
 
 class OutcomeSource:
@@ -223,3 +225,47 @@ def test_hours_that_are_mostly_hot_water_are_not_watched_for_heating_trouble():
     inputs.aux_kwh[5] = 2.0
     day = day_outcomes(inputs, PUMP, rts_base_c=18.0)[0]
     assert day.aux_kwh == 0.0
+
+
+class WindowSource:
+    """History as InfluxDB serves it: only the points in [start, stop)."""
+
+    def __init__(self, points):
+        self.points = points
+
+    def series(self, entity_id, start, stop, field=None):
+        return [
+            (moment, value)
+            for moment, value in self.points.get((entity_id, field), [])
+            if start <= moment < stop
+        ]
+
+
+def test_a_setpoint_unchanged_since_before_the_day_is_measured(settings):
+    """The setpoint is logged only when it changes: a day without a change still had it."""
+    source = WindowSource(
+        {
+            (settings.room_setpoint_entity, "temperature"): [
+                (START - timedelta(days=3), 18.0)
+            ]
+        }
+    )
+    inputs = load_outcome_inputs(
+        source, settings, START, START + timedelta(hours=24), feed_prices(24)
+    )
+    assert np.allclose(inputs.rts_c, 18.0)
+
+
+def test_the_first_hours_energy_counts_from_the_reading_before_it(settings):
+    source = WindowSource(
+        {
+            (settings.energy_counter_entity, None): [
+                (START - timedelta(minutes=30), 1000.0),
+                (START + timedelta(minutes=30), 1001.5),
+            ],
+        }
+    )
+    inputs = load_outcome_inputs(
+        source, settings, START, START + timedelta(hours=1), feed_prices(1)
+    )
+    assert inputs.compressor_kwh[0] == 1.5

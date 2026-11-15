@@ -19,6 +19,7 @@ import numpy as np
 import numpy.typing as npt
 
 from core.theria.plan.calibration_data import (
+    COUNTER_LEAD_IN_HOURS,
     MAX_AUX_KWH_PER_HOUR,
     MAX_ENERGY_KWH_PER_HOUR,
     OUTDOOR_PLAUSIBLE_C,
@@ -30,6 +31,7 @@ from core.theria.plan.prices import PricePeriod, hourly_price_array
 from core.theria.plan.pump_model import PumpParams, energy_kwh_per_hour
 from core.theria.plan.series import (
     despike,
+    from_earlier,
     hour_floor,
     hourly_counter_energy,
     hourly_grid,
@@ -220,23 +222,35 @@ def load_outcome_inputs(
         return to_hourly(source.series(entity, first, stop), first, n, how="mean")
 
     def counter(entity: str, max_kwh_per_hour: float) -> FloatArray:
-        return hourly_counter_energy(
-            source.series(entity, first, stop),
+        return from_earlier(
+            lambda since, hours: hourly_counter_energy(
+                source.series(entity, since, stop),
+                since,
+                hours,
+                max_kwh_per_hour,
+                SMALL_GAP_HOURS,
+            ),
             first,
             n,
-            max_kwh_per_hour,
-            SMALL_GAP_HOURS,
+            COUNTER_LEAD_IN_HOURS,
         )
 
     return OutcomeInputs(
         hours=hourly_grid(first, n),
         price_sek_per_kwh=hourly_price_array(prices, hourly_grid(first, n)),
-        rts_c=to_hourly(
-            source.series(settings.room_setpoint_entity, first, stop, "temperature"),
+        rts_c=from_earlier(
+            lambda since, hours: to_hourly(
+                source.series(
+                    settings.room_setpoint_entity, since, stop, "temperature"
+                ),
+                since,
+                hours,
+                how="last",
+                ffill_hours=SETPOINT_FFILL_HOURS,
+            ),
             first,
             n,
-            how="last",
-            ffill_hours=SETPOINT_FFILL_HOURS,
+            SETPOINT_FFILL_HOURS,
         ),
         t_out_c=interpolate_gaps(
             despike(

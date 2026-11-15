@@ -1,6 +1,7 @@
 """Aligning Home Assistant history to a regular hourly UTC grid and cleaning it."""
 
 from bisect import bisect_right
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 
@@ -19,6 +20,22 @@ def hour_floor(moment: datetime) -> datetime:
 def hourly_grid(start: datetime, n_hours: int) -> list[datetime]:
     first = hour_floor(start)
     return [first + timedelta(hours=i) for i in range(n_hours)]
+
+
+def from_earlier(
+    hourly: Callable[[datetime, int], FloatArray],
+    start: datetime,
+    n_hours: int,
+    lead_in_hours: int,
+) -> FloatArray:
+    """`hourly(first, n)` for the `n_hours` from `start`, computed from `lead_in_hours` earlier.
+
+    A sensor that is logged only when it changes has its value from before the window, and a
+    counter's first hour is the difference to the reading before it: loaded from the window's start
+    alone, both are missing however short the window is.
+    """
+    first = hour_floor(start) - timedelta(hours=lead_in_hours)
+    return hourly(first, n_hours + lead_in_hours)[lead_in_hours:]
 
 
 def to_hourly(
