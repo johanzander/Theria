@@ -1,7 +1,6 @@
-# Declared before the first FROM so that it can be used by the final FROM
-ARG BUILD_FROM
+ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base-python:3.13-alpine3.22
 
-FROM node:22-alpine AS frontend
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -31,11 +30,8 @@ LABEL \
     org.label-schema.schema-version="1.0" \
     org.label-schema.vcs-ref=${BUILD_REF}
 
-# Install requirements
+# Install build tools needed by Python dependencies
 RUN apk add --no-cache \
-    python3 \
-    py3-pip \
-    python3-dev \
     gcc \
     musl-dev \
     bash
@@ -60,7 +56,7 @@ COPY backend/run.sh ./
 # Create and use virtual environment
 RUN python3 -m venv /app/venv
 ENV PATH="/app/venv/bin:$PATH"
-ENV PYTHONPATH="/app:${PYTHONPATH}"
+ENV PYTHONPATH="/app"
 
 # Install Python requirements in the virtual environment
 RUN pip install --no-cache-dir --upgrade pip && \
